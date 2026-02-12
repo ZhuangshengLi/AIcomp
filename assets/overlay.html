@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>AIComp Overlay</title>
+	<style>
+		html, body {
+			margin: 0;
+			padding: 0;
+			width: 100%;
+			height: 100%;
+			background: transparent;
+			overflow: hidden;
+			/* Allow dragging the borderless window by grabbing anywhere. */
+			-webkit-app-region: drag;
+		}
+		.overlay {
+			width: 100%;
+			height: 100%;
+			position: relative;
+		}
+		#stage {
+			position: absolute;
+			inset: 0;
+			width: 100%;
+			height: 100%;
+			/* Keep canvas in drag region */
+			-webkit-app-region: drag;
+		}
+	</style>
+</head>
+<body>
+	<div class="overlay">
+		<canvas id="stage"></canvas>
+	</div>
+	<script>
+		const canvas = document.getElementById('stage');
+
+		let app = null;
+		let model = null;
+		let started = false;
+
+		const FIT_MARGIN = 8;
+		const FIT_MIN_W = 120;
+		const FIT_MIN_H = 120;
+		const FIT_MAX_W = 1200;
+		const FIT_MAX_H = 1600;
+		let fitMode = false;
+		let fitInFlight = false;
+
+		function applyConfig(config) {
+			if (!config || started) return;
+			started = true;
+			void initLive2D(config);
+		}
+
+		async function loadCubismCore(corePath) {
+			return await new Promise((resolve, reject) => {
+				try {
+					const { pathToFileURL } = require('url');
+					const s = document.createElement('script');
+					s.src = pathToFileURL(corePath).toString();
+					s.onload = () => resolve();
+					s.onerror = () => reject(new Error('Failed to load live2dcubismcore.min.js'));
+					document.head.appendChild(s);
+				} catch (e) {
+					reject(e);
+				}
+			});
+		}
+
+		function resize() {
+			if (!app) return;
+			const w = Math.max(1, window.innerWidth);
+			const h = Math.max(1, window.innerHeight);
+			app.renderer.resize(w, h);
+			if (model) {
+				model.x = w * 0.5;
+				model.y = fitMode ? h - FIT_MARGIN : h * 0.98;
+			}
+		}
+
+		function requestResize(width, height) {
+			try {
+				if (globalThis.aicompOverlay && typeof globalThis.aicompOverlay.requestResize === 'function') {
+					globalThis.aicompOverlay.requestResize(width, height);
+					return;
+				}
+			} catch {}
+			try {
+				const { ipcRenderer } = require('electron');
+				ipcRenderer.send('overlay-resize', { width, height });
+			} catch {}
+		}
+
+		function clamp(n, lo, hi) {
+			return n < lo ? lo : n > hi ? hi : n;
+		}
+
+		function isFiniteNumber(v) {
+			return typeof v === 'number' && Number.isFinite(v);
+		}
+
+		function startFaceStatePolling(assetBaseUrl) {
+			// mirror test/sdk测试/live2d_face_runtime.js behavior
+			const url = assetBaseUrl ? new URL('/aicomp_face_state.json', assetBaseUrl).toString() : './aicomp_face_state.json';
+			const pollMs = 50;
+			const allowKeys = new Set([
+				'angleX',
+				'angleY',
+				'angleZ',
+				'eyeBallX',
+				'eyeBallY',
+				'eyeLOpen',
+				'eyeROpen',
+				'mouthOpenY',
+				'mouthForm',
+			]);
+
+			let lastSeq = -1;
+			let inFlight = false;
+			let lastLogTs = 0;
+
+			const round2 = (n) => (typeof n === 'number' && Number.isFinite(n) ? Math.round(n * 100) / 100 : n);
+
+			function overlayLog(obj) {
+				try {
+					const { ipcRenderer } = require('electron');
+					ipcRenderer.send('overlay-log', obj);
+				} catch {}
+			}
+			window.AICOMP_FACE_STATE = window.AICOMP_FACE_STATE || {
+				angleX: 0,
+				angleY: 0,
+				angleZ: 0,
+				eyeBallX: 0,
+				eyeBallY: 0,
+				eyeLOpen: 1,
+				eyeROpen: 1,
+				mouthOpenY: 0,
+				mouthForm: 0,
+			};
+
+			async function pollOnce() {
+				if (inFlight) return;
+				inFlight = true;
+				try {
+					const bust = (url.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now();
+					const resp = await fetch(url + bust, { cache: 'no-store' });
+					if (!resp.ok) return;
+					const data = await resp.json();
+					if (!data || typeof data !== 'object') return;
+
+					try {
+						const meta = data._meta;
+						const seq = meta && typeof meta.seq === 'number' ? meta.seq : null;
+						if (seq != null) {
+							if (seq <= lastSeq) return;
+							lastSeq = seq;
+						}
+					} catch {}
+
+					const partial = {};
+					for (const k of allowKeys) {
+						const v = data[k];
+						if (isFiniteNumber(v)) partial[k] = v;
+					}
+					Object.assign(window.AICOMP_FACE_STATE, partial);
+
+					// Throttled log (every ~2s): params only.
+					const now = Date.now();
+					if (now - lastLogTs > 2000) {
+						lastLogTs = now;
+						const s = window.AICOMP_FACE_STATE || {};
+						overlayLog({
+							type: 'face_params',
+							sample: {
+								angleX: round2(s.angleX),
+								angleY: round2(s.angleY),
+								angleZ: round2(s.angleZ),
+								eyeBallX: round2(s.eyeBallX),
+								eyeBallY: round2(s.eyeBallY),
+								eyeLOpen: round2(s.eyeLOpen),
+								eyeROpen: round2(s.eyeROpen),
+								mouthOpenY: round2(s.mouthOpenY),
+								mouthForm: round2(s.mouthForm),
+							},
+						});
+					}
+				} catch {
+					// ignore transient fetch/parse errors (no log spam)
+				} finally {
+					inFlight = false;
+				}
+			}
+
+			pollOnce();
+			setInterval(pollOnce, pollMs);
+		}
+
+		function startFaceFramesPolling(assetBaseUrl) {
+			const url = assetBaseUrl ? new URL('/aicomp_face_frames.json', assetBaseUrl).toString() : './aicomp_face_frames.json';
+			const pollMs = 250;
+			let inFlight = false;
+			let lastLogTs = 0;
+			let lastMtime = 0;
+			let script = null; // { fps:number, frames:[], ts:number }
+			let scriptStart = 0;
+
+			const round2 = (n) => (typeof n === 'number' && Number.isFinite(n) ? Math.round(n * 100) / 100 : n);
+			function overlayLog(obj) {
+				try {
+					const { ipcRenderer } = require('electron');
+					ipcRenderer.send('overlay-log', obj);
+				} catch {}
+			}
+
+			async function pollOnce() {
+				if (inFlight) return;
+				inFlight = true;
+				try {
+					const bust = (url.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now();
+					const resp = await fetch(url + bust, { cache: 'no-store' });
+					if (!resp.ok) return;
+					const txt = await resp.text();
+					const mtime = resp.headers.get('last-modified') ? Date.parse(resp.headers.get('last-modified')) : 0;
+					// cheap change gate (mtime might be 0 on this server; fall back to string length)
+					const changed = mtime ? mtime !== lastMtime : true;
+					if (!changed && script) return;
+					lastMtime = mtime || lastMtime;
+
+					const data = JSON.parse(txt);
+					if (!data || typeof data !== 'object') return;
+					const fps = typeof data.fps === 'number' ? data.fps : 30;
+					const frames = Array.isArray(data.frames) ? data.frames : [];
+					if (!frames.length) return;
+					script = { fps: fps, frames: frames };
+					scriptStart = Date.now();
+					// no log (unused in smoother mode)
+				} catch {
+					// ignore
+				} finally {
+					inFlight = false;
+				}
+			}
+
+			function tick() {
+				if (!script || !script.frames || script.frames.length === 0) return;
+				const fps = Math.max(5, Math.min(60, Number(script.fps) || 30));
+				const frameMs = 1000 / fps;
+				const idx = Math.min(script.frames.length - 1, Math.max(0, Math.floor((Date.now() - scriptStart) / frameMs)));
+				const f = script.frames[idx] || {};
+				// Write into AICOMP_FACE_STATE (driver applies every frame)
+				const partial = {
+					angleX: f.angleX,
+					angleY: f.angleY,
+					angleZ: f.angleZ,
+					eyeBallX: f.eyeBallX,
+					eyeBallY: f.eyeBallY,
+					eyeLOpen: f.eyeLOpen,
+					eyeROpen: f.eyeROpen,
+					mouthOpenY: f.mouthOpenY,
+					mouthForm: f.mouthForm,
+				};
+				window.AICOMP_FACE_STATE = window.AICOMP_FACE_STATE || {};
+				Object.assign(window.AICOMP_FACE_STATE, partial);
+
+				// no log (unused in smoother mode)
+			}
+
+			pollOnce();
+			setInterval(pollOnce, pollMs);
+			// 30Hz playback tick (independent of Pixi FPS)
+			setInterval(tick, 33);
+		}
+
+		function attachFaceDriver(modelObj, app) {
+			try {
+				const internal = modelObj?.internalModel;
+				const core = internal?.coreModel;
+				if (!core || !app?.ticker) return;
+
+				// Disable built-ins that would override our params
+				try {
+					internal.eyeBlink = undefined;
+					internal.lipSync = false;
+					modelObj.interactive = false;
+					modelObj.interactiveChildren = false;
+				} catch {}
+
+				const ids = {
+					angleX: 'ParamAngleX',
+					angleY: 'ParamAngleY',
+					angleZ: 'ParamAngleZ',
+					eyeBallX: 'ParamEyeBallX',
+					eyeBallY: 'ParamEyeBallY',
+					eyeLOpen: 'ParamEyeLOpen',
+					eyeROpen: 'ParamEyeROpen',
+					mouthOpenY: 'ParamMouthOpenY',
+					mouthForm: 'ParamMouthForm',
+				};
+
+				const paramCache = new Map();
+				let missingLogged = false;
+				const round2 = (n) => (typeof n === 'number' && Number.isFinite(n) ? Math.round(n * 100) / 100 : n);
+				function overlayLog(obj) {
+					try {
+						const { ipcRenderer } = require('electron');
+						ipcRenderer.send('overlay-log', obj);
+					} catch {}
+				}
+				function setParam(id, value) {
+					if (!id || !isFiniteNumber(value)) return;
+					let info = paramCache.get(id);
+					if (!info) {
+						const idx = core.getParameterIndex(id);
+						if (idx < 0) {
+							if (!missingLogged) {
+								missingLogged = true;
+								overlayLog({ type: 'missing_param', id });
+							}
+							return;
+						}
+						info = {
+							idx,
+							min: core.getParameterMinimumValue(idx),
+							max: core.getParameterMaximumValue(idx),
+						};
+						paramCache.set(id, info);
+					}
+					core.setParameterValueByIndex(info.idx, clamp(value, info.min, info.max));
+				}
+
+				const priority = (window.PIXI && window.PIXI.UPDATE_PRIORITY && window.PIXI.UPDATE_PRIORITY.HIGH) || 25;
+				const tick = () => {
+					const s = window.AICOMP_FACE_STATE || {};
+					setParam(internal.idParamAngleX || ids.angleX, s.angleX);
+					setParam(internal.idParamAngleY || ids.angleY, s.angleY);
+					setParam(internal.idParamAngleZ || ids.angleZ, s.angleZ);
+					setParam(internal.idParamEyeBallX || ids.eyeBallX, s.eyeBallX);
+					setParam(internal.idParamEyeBallY || ids.eyeBallY, s.eyeBallY);
+					setParam(internal.idParamEyeLOpen || ids.eyeLOpen, s.eyeLOpen);
+					setParam(internal.idParamEyeROpen || ids.eyeROpen, s.eyeROpen);
+					setParam(internal.idParamMouthOpenY || ids.mouthOpenY, s.mouthOpenY);
+					setParam(internal.idParamMouthForm || ids.mouthForm, s.mouthForm);
+
+					// no log here; polling already logs params every ~2s
+				};
+
+				app.ticker.add(tick, null, priority);
+				// no log
+			} catch (e) {
+				console.warn('[overlay] attachFaceDriver failed', e);
+			}
+		}
+
+		function fitWindowToModel() {
+			if (!model || fitInFlight) return;
+			fitInFlight = true;
+			try {
+				// Ensure the model is positioned relative to the bottom margin
+				resize();
+
+				// Shift model so its bounds start at FIT_MARGIN (top-left)
+				const b1 = model.getBounds();
+				model.x += FIT_MARGIN - b1.x;
+				model.y += FIT_MARGIN - b1.y;
+
+				const b2 = model.getBounds();
+				const targetW = clamp(Math.ceil(b2.width*0.6 + FIT_MARGIN), FIT_MIN_W, FIT_MAX_W);
+				const targetH = clamp(Math.ceil(b2.height + FIT_MARGIN), FIT_MIN_H, FIT_MAX_H);
+				requestResize(targetW, targetH);
+			} catch (e) {
+				console.warn('[overlay] fitWindowToModel failed', e);
+			} finally {
+				setTimeout(() => {
+					fitInFlight = false;
+				}, 200);
+			}
+		}
+
+		async function tryResolveWatermarkParamId(settings, baseUrl) {
+			try {
+				const di = settings?.FileReferences?.DisplayInfo;
+				if (typeof di !== 'string' || !di) return null;
+				const u = new URL(di, baseUrl).toString();
+				const r = await fetch(u);
+				if (!r.ok) return null;
+				const j = await r.json();
+				const params = j?.Parameters;
+				if (!Array.isArray(params)) return null;
+				// Heuristic: find a parameter whose name mentions watermark ownership.
+				for (const p of params) {
+					const name = typeof p?.Name === 'string' ? p.Name : '';
+					const id = typeof p?.Id === 'string' ? p.Id : '';
+					if (!id) continue;
+					if (
+						name.includes('水印') ||
+						name.includes('模型所属') ||
+						name.toLowerCase().includes('watermark') ||
+						name.includes('b站') ||
+						name.toLowerCase().includes('bilibili')
+					) {
+						return id;
+					}
+				}
+				return null;
+			} catch {
+				return null;
+			}
+		}
+
+		function applyExp3ToModel(model, exp, resolvedWatermarkParamId) {
+			try {
+				const core = model?.internalModel?.coreModel;
+				if (!core) return;
+				const params = exp?.Parameters;
+				if (!Array.isArray(params)) return;
+
+				const hasGetIndex = typeof core.getParameterIndex === 'function';
+				const hasSet = typeof core.setParameterValueById === 'function';
+				const hasAdd = typeof core.addParameterValueById === 'function';
+				const hasMul = typeof core.multiplyParameterValueById === 'function';
+				if (!hasSet) return;
+
+				for (const p of params) {
+					let id = typeof p?.Id === 'string' ? p.Id : '';
+					const v = Number(p?.Value);
+					const blend = typeof p?.Blend === 'string' ? p.Blend : 'Overwrite';
+					if (!id || !Number.isFinite(v)) continue;
+
+					// Some VTubeStudio expressions use a placeholder id ("Param"). If it's not a real parameter,
+					// map it to the watermark/ownership parameter discovered from DisplayInfo.
+					if (resolvedWatermarkParamId) {
+						const isMissing =
+							hasGetIndex && typeof core.getParameterIndex(id) === 'number' && core.getParameterIndex(id) < 0;
+						if (id === 'Param' || isMissing) {
+							id = resolvedWatermarkParamId;
+						}
+					}
+
+					if (blend === 'Add' && hasAdd) {
+						core.addParameterValueById(id, v, 1);
+					} else if (blend === 'Multiply' && hasMul) {
+						core.multiplyParameterValueById(id, v, 1);
+					} else {
+						// Overwrite
+						core.setParameterValueById(id, v, 1);
+					}
+				}
+			} catch (e) {
+				console.error('[overlay] applyExp3ToModel failed', e);
+			}
+		}
+
+		async function initLive2D(config) {
+			try {
+				if (typeof require !== 'function') {
+					console.error('[overlay] nodeIntegration is required to load Live2D');
+					return;
+				}
+
+				const corePath = config.cubismCorePath;
+				const modelPath = config.live2dModelPath;
+				const coreUrl = config.cubismCoreUrl;
+				const modelUrl = config.live2dModelUrl;
+				if (!coreUrl && !corePath) {
+					console.error('[overlay] missing Cubism Core path/url');
+					return;
+				}
+				if (!modelUrl && !modelPath) {
+					console.error('[overlay] missing model3.json path/url');
+					return;
+				}
+
+				if (coreUrl) {
+					const s = document.createElement('script');
+					s.src = coreUrl;
+					await new Promise((resolve, reject) => {
+						s.onload = resolve;
+						s.onerror = () => reject(new Error('Failed to load live2dcubismcore.min.js'));
+						document.head.appendChild(s);
+					});
+				} else {
+					await loadCubismCore(corePath);
+				}
+
+				const { pathToFileURL } = require('url');
+				const PIXI = require('pixi.js');
+				// The plugin expects PIXI to be exposed globally.
+				globalThis.PIXI = PIXI;
+				// We only support Cubism 4 models (.model3.json) in this overlay.
+				// Using the cubism4 bundle avoids requiring Cubism 2 runtime (live2d.min.js).
+				const { Live2DModel } = require('pixi-live2d-display/cubism4');
+				// Ensure Live2D can update with Pixi ticker (otherwise model may appear blank).
+				try {
+					if (PIXI && PIXI.Ticker) {
+						Live2DModel.registerTicker(PIXI.Ticker);
+					}
+				} catch {}
+
+				// Pixi v6 API: create Application with options (no async init).
+				app = new PIXI.Application({
+					view: canvas,
+					transparent: true,
+					resolution: window.devicePixelRatio || 1,
+					autoDensity: true,
+					antialias: true,
+					width: Math.max(1, window.innerWidth),
+					height: Math.max(1, window.innerHeight),
+				});
+				const finalModelUrl = modelUrl ? modelUrl : pathToFileURL(modelPath).toString();
+
+				// Fetch settings JSON and encode resource filenames to avoid XHR issues with spaces/Unicode.
+				let settings = null;
+				try {
+					const r = await fetch(finalModelUrl);
+					if (!r.ok) throw new Error(`model3.json fetch failed: ${r.status} ${r.statusText}`);
+					settings = await r.json();
+					settings.url = finalModelUrl; // required by pixi-live2d-display ModelSettings
+
+					const looksLikeFile = (s) => {
+						if (typeof s !== 'string') return false;
+						// likely file paths: have extension, or contain slashes
+						return s.includes('/') || /\.[a-zA-Z0-9]{2,5}$/.test(s);
+					};
+					const encodeFilesDeep = (x) => {
+						if (typeof x === 'string') {
+							return looksLikeFile(x) ? encodeURI(x) : x;
+						}
+						if (Array.isArray(x)) return x.map(encodeFilesDeep);
+						if (x && typeof x === 'object') {
+							for (const k of Object.keys(x)) {
+								x[k] = encodeFilesDeep(x[k]);
+							}
+							return x;
+						}
+						return x;
+					};
+					if (settings && typeof settings === 'object') {
+						if (settings.FileReferences) {
+							settings.FileReferences = encodeFilesDeep(settings.FileReferences);
+						} else {
+							// fallback: encode any file-like strings in the whole settings object
+							settings = encodeFilesDeep(settings);
+						}
+					}
+
+					// Self-test: ensure moc and one texture are reachable (via encoded URLs).
+					const base = new URL(finalModelUrl);
+					const moc = settings?.FileReferences?.Moc;
+					const tex0 = settings?.FileReferences?.Textures?.[0];
+					if (typeof moc === 'string') {
+						const u = new URL(moc, base).toString();
+						const h = await fetch(u, { method: 'HEAD' });
+						if (!h.ok) throw new Error(`moc3 HEAD failed: ${h.status} ${h.statusText}`);
+					}
+					if (typeof tex0 === 'string') {
+						const u = new URL(tex0, base).toString();
+						const h = await fetch(u, { method: 'HEAD' });
+						if (!h.ok) throw new Error(`texture HEAD failed: ${h.status} ${h.statusText}`);
+					}
+				} catch (e) {
+					console.error('[overlay] asset self-check failed', e);
+					return;
+				}
+
+				// Timeout guard so we don't hang silently.
+				const timeoutMs = 12000;
+				model = await Promise.race([
+					Live2DModel.from(settings, { crossOrigin: 'anonymous' }),
+					new Promise((_, reject) => setTimeout(() => reject(new Error(`Live2D load timeout (${timeoutMs}ms)`)), timeoutMs)),
+				]);
+				try {
+					model.autoUpdate = true;
+				} catch {}
+				model.anchor.set(0.5, 1.0);
+				model.alpha = 1;
+				model.visible = true;
+				// Scale to fit (use bounds if available)
+				const w = Math.max(1, window.innerWidth);
+				const h = Math.max(1, window.innerHeight);
+				let bw = model.width;
+				let bh = model.height;
+				try {
+					const b = model.getLocalBounds();
+					if (b && b.width > 0 && b.height > 0) {
+						bw = b.width;
+						bh = b.height;
+					}
+				} catch {}
+				const s = Math.min((w * 0.9) / Math.max(1, bw), (h * 0.92) / Math.max(1, bh));
+				model.scale.set(s);
+				app.stage.addChild(model);
+				resize();
+
+				// Apply watermark-removal expression if provided by the model pack (official).
+				// File: test/sdk测试/空-免费版/去水印.exp3.json
+				try {
+					const expUrl = new URL(encodeURI('去水印.exp3.json'), finalModelUrl).toString();
+					const r = await fetch(expUrl);
+					if (r.ok) {
+						const exp = await r.json();
+						// Apply the official VTubeStudio expression as-is.
+						applyExp3ToModel(model, exp, null);
+						// Also force the dedicated watermark toggle parameter if present.
+						try {
+							const core = model?.internalModel?.coreModel;
+							if (core && typeof core.setParameterValueById === 'function') {
+								core.setParameterValueById('Param', 1, 1);
+							}
+						} catch {}
+					} else {
+						// Not fatal if model pack doesn't ship the expression.
+						console.warn('[overlay] watermark expression not found', expUrl, r.status);
+					}
+				} catch (e) {
+					console.warn('[overlay] watermark expression apply failed', e);
+				}
+
+				// Smoother path: poll high-frequency state JSON produced by face_controller.py
+				startFaceStatePolling(config.assetBaseUrl);
+				attachFaceDriver(model, app);
+
+				// Fit the transparent window to the model bounds (snug window).
+				fitMode = true;
+				setTimeout(() => {
+					fitWindowToModel();
+					setTimeout(() => fitWindowToModel(), 120);
+				}, 0);
+
+				window.addEventListener('resize', resize);
+			} catch (e) {
+				console.error('[overlay] Live2D init failed', e);
+			}
+		}
+
+		if (window.aicompOverlay && typeof window.aicompOverlay.onConfig === 'function') {
+			window.aicompOverlay.onConfig((config) => {
+				applyConfig(config);
+			});
+			const initial = window.aicompOverlay.getConfig && window.aicompOverlay.getConfig();
+			if (initial) applyConfig(initial);
+		}
+	</script>
+</body>
+</html>
+

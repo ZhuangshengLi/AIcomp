@@ -1,0 +1,114 @@
+{
+  "name": "aicomp",
+  "displayName": "aicomp",
+  "description": "AIComp 扩展负责 Live2D 覆盖层的启动、关闭与配置。Live2D 渲染发生在 Electron 创建的透明置顶窗口中，而不是 VS Code 的 Webview。",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.70.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onCommand:aicomp.startOverlay",
+    "onCommand:aicomp.stopOverlay",
+    "onCommand:aicomp.setRole",
+    "onCommand:aicomp.toggleOverlayInteraction",
+    "onCommand:aicomp.reactToText",
+    "onView:aicomp.sidebarView"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aicomp",
+          "title": "AIComp",
+          "icon": "assets/aicomp.svg"
+        }
+      ]
+    },
+    "views": {
+      "aicomp": [
+        {
+          "id": "aicomp.sidebarView",
+          "name": "AIComp",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "aicomp.startOverlay",
+        "title": "AIComp: 启动 Overlay"
+      },
+      {
+        "command": "aicomp.stopOverlay",
+        "title": "AIComp: 关闭 Overlay"
+      },
+      {
+        "command": "aicomp.setRole",
+        "title": "AIComp: 设置 Overlay 角色"
+      },
+      {
+        "command": "aicomp.toggleOverlayInteraction",
+        "title": "AIComp: 切换 Overlay 交互"
+      },
+      {
+        "command": "aicomp.reactToText",
+        "title": "AIComp: 输入文字驱动表情"
+      }
+    ],
+    "configuration": {
+      "title": "AIComp",
+      "properties": {
+        "aicomp.overlay.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否在 VS Code 启动后拉起 overlay 窗口。"
+        },
+        "aicomp.overlay.role": {
+          "type": "string",
+          "default": "cheerleader",
+          "description": "Overlay 角色名称。"
+        },
+        "aicomp.overlay.interactive": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否允许鼠标与 overlay 交互（关闭时可透过点击）。"
+        },
+        "aicomp.overlay.electronPath": {
+          "type": "string",
+          "default": "",
+          "description": "自定义 electron 可执行文件路径（或 PATH 中的 electron 命令）。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile && npm run lint",
+    "lint": "eslint src",
+    "test": "vscode-test"
+  },
+  "dependencies": {
+    "electron": "^40.0.0",
+    "pixi-live2d-display": "^0.4.0",
+    "pixi.js": "^6.5.10"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "22.x",
+    "@types/vscode": "^1.108.1",
+    "@vscode/test-cli": "^0.0.11",
+    "@vscode/test-electron": "^2.5.2",
+    "eslint": "^9.39.2",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.52.0"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
+}
