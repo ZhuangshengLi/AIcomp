@@ -1,6 +1,6 @@
 # AIComp
 
-AIComp 扩展负责 Live2D 覆盖层的启动、关闭与配置。Live2D 渲染发生在 Electron 创建的透明置顶窗口中，而不是 VS Code 的 Webview。
+AIComp 扩展负责 Live2D 覆盖层的启动、关闭与配置。Live2D 渲染发生在 Electron 创建的透明置顶窗口中。
 
 ## Features
 
